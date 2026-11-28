@@ -2,7 +2,7 @@
 
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, token, xdr::ToXdr, Address,
-    Bytes, BytesN, Env, Vec,
+    Bytes, BytesN, Env, Map, Vec,
 };
 
 const TTL_THRESHOLD: u32 = 518_400;
@@ -10,6 +10,7 @@ const TTL_THRESHOLD: u32 = 518_400;
 const TTL_EXTEND_TO: u32 = 2_073_600;
 
 const MAX_PROOF_LEN: u32 = 32;
+const MAX_EPOCH_PAYOUTS: u32 = 64;
 
 pub const MAX_CLAIM_WINDOW_SECS: u64 = 90 * 86_400;
 
@@ -28,6 +29,16 @@ pub enum Error {
     NoPendingAdmin = 9,
     ProofTooLong = 10,
     InvalidDeadline = 11,
+    DuplicateRecipient = 12,
+    TooManyPayouts = 13,
+    TotalOverflow = 14,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Payout {
+    pub recipient: Address,
+    pub amount: i128,
 }
 
 #[contracttype]
@@ -99,15 +110,17 @@ impl FeeSplitter {
     pub fn post_epoch(
         env: Env,
         epoch: u32,
-        root: BytesN<32>,
-        total: i128,
+        payouts: Vec<Payout>,
         claim_deadline: u64,
     ) -> Result<(), Error> {
         let admin = read_admin(&env);
         admin.require_auth();
 
-        if total <= 0 {
+        if payouts.is_empty() {
             return Err(Error::InvalidAmount);
+        }
+        if payouts.len() > MAX_EPOCH_PAYOUTS {
+            return Err(Error::TooManyPayouts);
         }
         let now = env.ledger().timestamp();
         if claim_deadline <= now || claim_deadline - now > MAX_CLAIM_WINDOW_SECS {
@@ -117,6 +130,24 @@ impl FeeSplitter {
         if env.storage().persistent().has(&key) {
             return Err(Error::EpochExists);
         }
+
+        let mut total = 0i128;
+        let mut seen = Map::<Address, bool>::new(&env);
+        let mut leaves = Vec::<BytesN<32>>::new(&env);
+        for payout in payouts.iter() {
+            if payout.amount <= 0 {
+                return Err(Error::InvalidAmount);
+            }
+            if seen.contains_key(payout.recipient.clone()) {
+                return Err(Error::DuplicateRecipient);
+            }
+            seen.set(payout.recipient.clone(), true);
+            total = total
+                .checked_add(payout.amount)
+                .ok_or(Error::TotalOverflow)?;
+            leaves.push_back(leaf_hash(&env, epoch, &payout.recipient, payout.amount));
+        }
+        let root = tree_root(&env, leaves);
 
         let info = EpochInfo {
             root,
@@ -323,6 +354,24 @@ fn compute_root(env: &Env, leaf: BytesN<32>, proof: &Vec<BytesN<32>>) -> BytesN<
         acc = node_hash(env, &acc, &sibling);
     }
     acc
+}
+
+fn tree_root(env: &Env, mut level: Vec<BytesN<32>>) -> BytesN<32> {
+    while level.len() > 1 {
+        let mut next = Vec::new(env);
+        let mut i = 0;
+        while i < level.len() {
+            let left = level.get(i).unwrap();
+            let parent = match level.get(i + 1) {
+                Some(right) => node_hash(env, &left, &right),
+                None => left,
+            };
+            next.push_back(parent);
+            i += 2;
+        }
+        level = next;
+    }
+    level.get(0).unwrap()
 }
 
 #[cfg(test)]

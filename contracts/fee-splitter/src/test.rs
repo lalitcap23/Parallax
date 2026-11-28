@@ -108,6 +108,21 @@ fn root(e: &Epoch) -> BytesN<32> {
     e.levels.last().unwrap()[0].clone()
 }
 
+fn payouts(s: &Setup, e: &Epoch) -> Vec<Payout> {
+    let mut result = Vec::new(&s.env);
+    for (recipient, amount) in e.recipients.iter().zip(e.amounts.iter()) {
+        result.push_back(Payout {
+            recipient: recipient.clone(),
+            amount: *amount,
+        });
+    }
+    result
+}
+
+fn post(s: &Setup, epoch: u32, e: &Epoch, deadline: u64) {
+    s.client.post_epoch(&epoch, &payouts(s, e), &deadline);
+}
+
 #[test]
 fn post_and_claim_all_recipients_odd_tree() {
     let s = setup();
@@ -117,9 +132,10 @@ fn post_and_claim_all_recipients_odd_tree() {
     let deadline = s.env.ledger().timestamp() + 30 * DAY;
 
     let admin_before = s.token.balance(&s.admin);
-    s.client.post_epoch(&1, &root(&e), &total, &deadline);
+    post(&s, 1, &e, deadline);
     assert_eq!(s.token.balance(&s.admin), admin_before - total);
     assert_eq!(s.token.balance(&s.client.address), total);
+    assert_eq!(s.client.epoch(&1).unwrap().root, root(&e));
 
     for (i, r) in e.recipients.iter().enumerate() {
         let proof = proof_for(&s.env, &e.levels, i);
@@ -137,7 +153,7 @@ fn single_leaf_tree_has_empty_proof() {
     let s = setup();
     let e = make_epoch(&s, 2, &[5_0000000]);
     let deadline = s.env.ledger().timestamp() + DAY;
-    s.client.post_epoch(&2, &root(&e), &5_0000000, &deadline);
+    post(&s, 2, &e, deadline);
     s.client
         .claim(&2, &e.recipients[0], &5_0000000, &Vec::new(&s.env));
     assert_eq!(s.token.balance(&e.recipients[0]), 5_0000000);
@@ -149,8 +165,7 @@ fn larger_tree_every_leaf_claims() {
     let amounts: StdVec<i128> = (1..=11).map(|i| i * 1_0000000).collect();
     let e = make_epoch(&s, 3, &amounts);
     let total: i128 = amounts.iter().sum();
-    s.client
-        .post_epoch(&3, &root(&e), &total, &(s.env.ledger().timestamp() + DAY));
+    post(&s, 3, &e, s.env.ledger().timestamp() + DAY);
     for (i, amount) in amounts.iter().enumerate() {
         let proof = proof_for(&s.env, &e.levels, i);
         s.client.claim(&3, &e.recipients[i], amount, &proof);
@@ -162,8 +177,7 @@ fn larger_tree_every_leaf_claims() {
 fn wrong_amount_or_recipient_is_rejected() {
     let s = setup();
     let e = make_epoch(&s, 1, &[10, 20, 30, 40]);
-    s.client
-        .post_epoch(&1, &root(&e), &100, &(s.env.ledger().timestamp() + DAY));
+    post(&s, 1, &e, s.env.ledger().timestamp() + DAY);
     let proof = proof_for(&s.env, &e.levels, 0);
 
     assert_eq!(
@@ -187,11 +201,9 @@ fn wrong_amount_or_recipient_is_rejected() {
 fn leaf_for_other_epoch_is_rejected() {
     let s = setup();
     let e1 = make_epoch(&s, 1, &[10, 20]);
-    s.client
-        .post_epoch(&1, &root(&e1), &30, &(s.env.ledger().timestamp() + DAY));
+    post(&s, 1, &e1, s.env.ledger().timestamp() + DAY);
 
-    s.client
-        .post_epoch(&2, &root(&e1), &30, &(s.env.ledger().timestamp() + DAY));
+    post(&s, 2, &e1, s.env.ledger().timestamp() + DAY);
     let proof = proof_for(&s.env, &e1.levels, 0);
     assert_eq!(
         s.client.try_claim(&2, &e1.recipients[0], &10, &proof),
@@ -203,8 +215,7 @@ fn leaf_for_other_epoch_is_rejected() {
 fn double_claim_is_rejected() {
     let s = setup();
     let e = make_epoch(&s, 1, &[10, 20]);
-    s.client
-        .post_epoch(&1, &root(&e), &30, &(s.env.ledger().timestamp() + DAY));
+    post(&s, 1, &e, s.env.ledger().timestamp() + DAY);
     let proof = proof_for(&s.env, &e.levels, 1);
     s.client.claim(&1, &e.recipients[1], &20, &proof);
     assert_eq!(
@@ -214,20 +225,34 @@ fn double_claim_is_rejected() {
 }
 
 #[test]
-fn claims_cannot_exceed_funded_total() {
+fn post_epoch_funds_every_committed_leaf() {
     let s = setup();
-
     let e = make_epoch(&s, 1, &[100, 200]);
-    s.client
-        .post_epoch(&1, &root(&e), &250, &(s.env.ledger().timestamp() + DAY));
+    let before = s.token.balance(&s.admin);
+    post(&s, 1, &e, s.env.ledger().timestamp() + DAY);
+    assert_eq!(s.token.balance(&s.admin), before - 300);
+    assert_eq!(s.client.epoch(&1).unwrap().total, 300);
     s.client
         .claim(&1, &e.recipients[1], &200, &proof_for(&s.env, &e.levels, 1));
-    assert_eq!(
-        s.client
-            .try_claim(&1, &e.recipients[0], &100, &proof_for(&s.env, &e.levels, 0)),
-        Err(Ok(Error::ExceedsEpochTotal))
-    );
-    assert_eq!(s.token.balance(&s.client.address), 50);
+    s.client
+        .claim(&1, &e.recipients[0], &100, &proof_for(&s.env, &e.levels, 0));
+    assert_eq!(s.token.balance(&s.client.address), 0);
+}
+
+#[test]
+fn failed_funding_does_not_create_epoch() {
+    let s = setup();
+    let mut payouts = Vec::new(&s.env);
+    payouts.push_back(Payout {
+        recipient: Address::generate(&s.env),
+        amount: s.token.balance(&s.admin) + 1,
+    });
+    let result = s
+        .client
+        .try_post_epoch(&1, &payouts, &(s.env.ledger().timestamp() + DAY));
+    assert!(result.is_err());
+    assert!(s.client.epoch(&1).is_none());
+    assert_eq!(s.token.balance(&s.client.address), 0);
 }
 
 #[test]
@@ -236,24 +261,23 @@ fn input_validation() {
     let e = make_epoch(&s, 1, &[10]);
     let now = s.env.ledger().timestamp();
     assert_eq!(
-        s.client.try_post_epoch(&1, &root(&e), &0, &(now + DAY)),
+        s.client.try_post_epoch(&1, &Vec::new(&s.env), &(now + DAY)),
         Err(Ok(Error::InvalidAmount))
     );
     assert_eq!(
-        s.client.try_post_epoch(&1, &root(&e), &10, &now),
+        s.client.try_post_epoch(&1, &payouts(&s, &e), &now),
         Err(Ok(Error::InvalidDeadline))
     );
     let too_far = now + MAX_CLAIM_WINDOW_SECS + 1;
     assert_eq!(
-        s.client.try_post_epoch(&1, &root(&e), &10, &too_far),
+        s.client.try_post_epoch(&1, &payouts(&s, &e), &too_far),
         Err(Ok(Error::InvalidDeadline))
     );
 
-    s.client
-        .post_epoch(&99, &root(&e), &10, &(now + MAX_CLAIM_WINDOW_SECS));
-    s.client.post_epoch(&1, &root(&e), &10, &(now + DAY));
+    post(&s, 99, &e, now + MAX_CLAIM_WINDOW_SECS);
+    post(&s, 1, &e, now + DAY);
     assert_eq!(
-        s.client.try_post_epoch(&1, &root(&e), &10, &(now + DAY)),
+        s.client.try_post_epoch(&1, &payouts(&s, &e), &(now + DAY)),
         Err(Ok(Error::EpochExists))
     );
     assert_eq!(
@@ -277,11 +301,82 @@ fn input_validation() {
 }
 
 #[test]
+fn invalid_payout_lists_are_rejected() {
+    let s = setup();
+    let deadline = s.env.ledger().timestamp() + DAY;
+    let recipient = Address::generate(&s.env);
+    let mut zero = Vec::new(&s.env);
+    zero.push_back(Payout {
+        recipient: recipient.clone(),
+        amount: 0,
+    });
+    assert_eq!(
+        s.client.try_post_epoch(&1, &zero, &deadline),
+        Err(Ok(Error::InvalidAmount))
+    );
+
+    let mut duplicate = Vec::new(&s.env);
+    duplicate.push_back(Payout {
+        recipient: recipient.clone(),
+        amount: 10,
+    });
+    duplicate.push_back(Payout {
+        recipient,
+        amount: 20,
+    });
+    assert_eq!(
+        s.client.try_post_epoch(&1, &duplicate, &deadline),
+        Err(Ok(Error::DuplicateRecipient))
+    );
+
+    let mut overflow = Vec::new(&s.env);
+    overflow.push_back(Payout {
+        recipient: Address::generate(&s.env),
+        amount: i128::MAX,
+    });
+    overflow.push_back(Payout {
+        recipient: Address::generate(&s.env),
+        amount: 1,
+    });
+    assert_eq!(
+        s.client.try_post_epoch(&1, &overflow, &deadline),
+        Err(Ok(Error::TotalOverflow))
+    );
+
+    let mut too_many = Vec::new(&s.env);
+    for _ in 0..65 {
+        too_many.push_back(Payout {
+            recipient: Address::generate(&s.env),
+            amount: 1,
+        });
+    }
+    assert_eq!(
+        s.client.try_post_epoch(&1, &too_many, &deadline),
+        Err(Ok(Error::TooManyPayouts))
+    );
+}
+
+#[test]
+fn maximum_payout_count_is_postable() {
+    let s = setup();
+    let amounts = [1i128; 64];
+    let e = make_epoch(&s, 1, &amounts);
+    post(&s, 1, &e, s.env.ledger().timestamp() + DAY);
+    assert_eq!(s.client.epoch(&1).unwrap().total, 64);
+    assert_eq!(s.client.epoch(&1).unwrap().root, root(&e));
+    s.client
+        .claim(&1, &e.recipients[0], &1, &proof_for(&s.env, &e.levels, 0));
+    s.client
+        .claim(&1, &e.recipients[63], &1, &proof_for(&s.env, &e.levels, 63));
+    assert_eq!(s.token.balance(&s.client.address), 62);
+}
+
+#[test]
 fn deadline_and_reclaim_flow() {
     let s = setup();
     let e = make_epoch(&s, 1, &[10, 20, 30]);
     let start = s.env.ledger().timestamp();
-    s.client.post_epoch(&1, &root(&e), &60, &(start + DAY));
+    post(&s, 1, &e, start + DAY);
     s.client
         .claim(&1, &e.recipients[0], &10, &proof_for(&s.env, &e.levels, 0));
 
@@ -308,8 +403,7 @@ fn deadline_and_reclaim_flow() {
 fn post_epoch_requires_admin_auth() {
     let s = setup();
     let e = make_epoch(&s, 1, &[10]);
-    s.client
-        .post_epoch(&1, &root(&e), &10, &(s.env.ledger().timestamp() + DAY));
+    post(&s, 1, &e, s.env.ledger().timestamp() + DAY);
     let auths = s.env.auths();
     assert!(
         auths.iter().any(|(addr, _)| *addr == s.admin),
@@ -328,15 +422,19 @@ fn post_epoch_without_auth_panics() {
     let id = env.register(FeeSplitter, (admin, sac.address()));
     let client = FeeSplitterClient::new(&env, &id);
 
-    client.post_epoch(&1, &BytesN::from_array(&env, &[0u8; 32]), &10, &2_000_000);
+    let mut payouts = Vec::new(&env);
+    payouts.push_back(Payout {
+        recipient: Address::generate(&env),
+        amount: 10,
+    });
+    client.post_epoch(&1, &payouts, &2_000_000);
 }
 
 #[test]
 fn claim_needs_no_auth_and_pays_leaf_recipient_only() {
     let s = setup();
     let e = make_epoch(&s, 1, &[10, 20]);
-    s.client
-        .post_epoch(&1, &root(&e), &30, &(s.env.ledger().timestamp() + DAY));
+    post(&s, 1, &e, s.env.ledger().timestamp() + DAY);
     s.client
         .claim(&1, &e.recipients[0], &10, &proof_for(&s.env, &e.levels, 0));
 
@@ -378,10 +476,28 @@ fn leaf_test_vectors() {
     std::println!("VECTOR_C={}", hex(&lc.to_array()));
     assert_eq!(hex(&lg.to_array()), VECTOR_G);
     assert_eq!(hex(&lc.to_array()), VECTOR_C);
+
+    let mut payouts = Vec::new(&s.env);
+    payouts.push_back(Payout {
+        recipient: c,
+        amount: 987_654_321_000,
+    });
+    payouts.push_back(Payout {
+        recipient: g,
+        amount: 1_234_567,
+    });
+    s.client
+        .post_epoch(&7, &payouts, &(s.env.ledger().timestamp() + DAY));
+    assert_eq!(
+        hex(&s.client.epoch(&7).unwrap().root.to_array()),
+        VECTOR_ROOT
+    );
+    assert_eq!(s.client.epoch(&7).unwrap().total, 987_655_555_567);
 }
 
 const VECTOR_G: &str = "f00264a49baff66d378dae4de04980a02ef28ecca53361a15298e435e0fa8eb9";
 const VECTOR_C: &str = "1f984028e837d6c4d8005fd562f5fb951c615deee93e18e7bd892238a1626552";
+const VECTOR_ROOT: &str = "c9fdaa269755d00c380dccab492a1e857ce7cd0bbdd4a416d523fa42892d89ef";
 
 fn hex(b: &[u8]) -> std::string::String {
     b.iter().map(|x| std::format!("{:02x}", x)).collect()
