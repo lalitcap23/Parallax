@@ -2,6 +2,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { Address } from "@stellar/stellar-sdk";
 export type Hash = Uint8Array;
 const I128_MAX = (1n << 127n) - 1n;
+export const MAX_EPOCH_PAYOUTS = 64;
 export function leafHash(epoch: number, recipient: string, amount: bigint): Hash {
     if (!Number.isInteger(epoch) || epoch < 0 || epoch > 0xffffffff) {
         throw new Error(`epoch must be a u32, got ${epoch}`);
@@ -60,8 +61,8 @@ export function verifyProof(leaf: Hash, proof: readonly Hash[], root: Hash): boo
     return compareBytes(acc, root) === 0;
 }
 export interface EpochEntry {
-    recipient: string;
-    amount: bigint;
+    readonly recipient: string;
+    readonly amount: bigint;
 }
 export interface EpochClaim extends EpochEntry {
     proof: string[];
@@ -70,22 +71,29 @@ export interface BuiltEpoch {
     epoch: number;
     root: string;
     total: bigint;
+    payouts: readonly EpochEntry[];
     claims: EpochClaim[];
 }
 export function buildEpoch(epoch: number, entries: readonly EpochEntry[]): BuiltEpoch {
+    if (entries.length > MAX_EPOCH_PAYOUTS)
+        throw new Error(`Epoch has more than ${MAX_EPOCH_PAYOUTS} payouts`);
     const seen = new Set<string>();
     for (const e of entries) {
         if (seen.has(e.recipient))
             throw new Error(`Duplicate recipient in epoch: ${e.recipient}`);
         seen.add(e.recipient);
     }
-    const sorted = entries.slice().sort((a, b) => (a.recipient < b.recipient ? -1 : 1));
+    const sorted = entries.map((entry) => ({ recipient: entry.recipient, amount: entry.amount })).sort((a, b) => (a.recipient < b.recipient ? -1 : 1));
     const leaves = sorted.map((e) => leafHash(epoch, e.recipient, e.amount));
+    const total = sorted.reduce((sum, entry) => sum + entry.amount, 0n);
+    if (total > I128_MAX)
+        throw new Error("Epoch total exceeds i128");
     const tree = buildTree(leaves);
     return {
         epoch,
         root: toHex(tree.root),
-        total: sorted.reduce((s, e) => s + e.amount, 0n),
+        total,
+        payouts: sorted,
         claims: sorted.map((e, i) => ({ ...e, proof: getProof(tree, i).map(toHex) })),
     };
 }

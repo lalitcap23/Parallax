@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { Keypair } from "@stellar/stellar-sdk";
-import { buildEpoch, buildTree, fromHex, getProof, leafHash, toHex, verifyProof } from "../src/merkle.js";
+import { buildEpoch, buildTree, fromHex, getProof, leafHash, MAX_EPOCH_PAYOUTS, toHex, verifyProof } from "../src/merkle.js";
 describe("leafHash matches the Soroban contract", () => {
     it("G-address vector", () => {
         const h = leafHash(7, "GBMUZ7DCFWJ47CI2FGFR4NIVSZNPPZENJJWNG7THSRWQWFZVNUNZJTR4", 1234567n);
@@ -46,11 +46,20 @@ describe("buildEpoch", () => {
     const a = Keypair.random().publicKey();
     const b = Keypair.random().publicKey();
     const c = Keypair.random().publicKey();
+    it("matches the contract two-recipient root vector", () => {
+        const epoch = buildEpoch(7, [
+            { recipient: "GBMUZ7DCFWJ47CI2FGFR4NIVSZNPPZENJJWNG7THSRWQWFZVNUNZJTR4", amount: 1_234_567n },
+            { recipient: "CAE2G5Z77UP7GYPYGFOWFGW7C7J6I4YP2AFGSADRKQY62SYUFLPNFTXL", amount: 987_654_321_000n },
+        ]);
+        expect(epoch.root).toBe("c9fdaa269755d00c380dccab492a1e857ce7cd0bbdd4a416d523fa42892d89ef");
+        expect(epoch.total).toBe(987_655_555_567n);
+    });
     it("is deterministic regardless of input order and proofs verify", () => {
         const e1 = buildEpoch(5, [{ recipient: a, amount: 10n }, { recipient: b, amount: 20n }, { recipient: c, amount: 30n }]);
         const e2 = buildEpoch(5, [{ recipient: c, amount: 30n }, { recipient: a, amount: 10n }, { recipient: b, amount: 20n }]);
         expect(e1.root).toBe(e2.root);
         expect(e1.total).toBe(60n);
+        expect(e1.payouts.map((p) => p.recipient)).toEqual(e1.claims.map((c) => c.recipient));
         for (const claim of e1.claims) {
             const ok = verifyProof(leafHash(5, claim.recipient, claim.amount), claim.proof.map(fromHex), fromHex(e1.root));
             expect(ok).toBe(true);
@@ -58,6 +67,18 @@ describe("buildEpoch", () => {
     });
     it("rejects duplicate recipients (the contract allows one claim per recipient)", () => {
         expect(() => buildEpoch(1, [{ recipient: a, amount: 1n }, { recipient: a, amount: 2n }])).toThrow(/Duplicate/);
+    });
+    it("rejects epochs the contract cannot post", () => {
+        const entries = Array.from({ length: MAX_EPOCH_PAYOUTS + 1 }, () => ({ recipient: a, amount: 1n }));
+        expect(() => buildEpoch(1, entries)).toThrow(/more than 64/);
+        expect(() => buildEpoch(1, [{ recipient: a, amount: (1n << 127n) - 1n }, { recipient: b, amount: 1n }])).toThrow(/exceeds i128/);
+    });
+    it("keeps the posting list independent of the input", () => {
+        const input = [{ recipient: a, amount: 10n }];
+        const epoch = buildEpoch(1, input);
+        input[0]!.amount = 99n;
+        expect(epoch.payouts[0]!.amount).toBe(10n);
+        expect(epoch.total).toBe(10n);
     });
 });
 describe("hex helpers", () => {
