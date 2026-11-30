@@ -52,9 +52,11 @@ distort its margin math; the runner refuses an account holding a long XLM positi
 
 1. Builder fees accrue to the Parallax builder address on Hyperliquid.
 2. Each epoch, fees are attributed to wallet partners and totalled per partner.
-3. `buildEpoch` produces the root, total and per-partner proofs.
-4. The admin multisig bridges the partner total to Stellar and calls `post_epoch`, which
-   pulls the full amount into the contract; partners (or anyone) call `claim`.
+3. `buildEpoch` produces an ordered payout list, root, total, and per-partner proofs.
+4. The admin multisig bridges the partner total to Stellar and calls `post_epoch` with the
+   ordered payout list. The contract rejects duplicate recipients and invalid amounts, computes
+   the root and total itself, and pulls the full total. Each epoch is capped at 64 payouts.
+   Partners (or anyone) can then call `claim` with a proof.
 5. Claim windows are capped at 90 days; unclaimed funds return to the admin after the deadline.
 
 ## Testnet checklist before mainnet
