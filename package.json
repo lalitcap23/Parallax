@@ -1,0 +1,10 @@
+{
+  "name": "parallax",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "scripts": {
+    "test": "npm run test --workspaces",
+    "typecheck": "npm run typecheck --workspaces",
+    "test:contracts": "cargo test --workspace"
+  }
+}
