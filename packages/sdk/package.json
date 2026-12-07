@@ -1,0 +1,25 @@
+{
+  "name": "@parallax/sdk",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "prebuild": "npm run build --workspace @parallax/core",
+    "build": "tsc -p tsconfig.build.json",
+    "pretypecheck": "npm run build --workspace @parallax/core",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "pretest": "npm run build --workspace @parallax/core",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@parallax/core": "0.1.0",
+    "@stellar/stellar-sdk": "^17.5.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  }
+}
