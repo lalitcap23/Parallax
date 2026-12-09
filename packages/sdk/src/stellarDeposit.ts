@@ -1,4 +1,4 @@
-import { Account, Address, BASE_FEE, Contract, Networks, Transaction, TransactionBuilder, rpc } from "@stellar/stellar-sdk";
+import { Account, BASE_FEE, Contract, Networks, StrKey, Transaction, TransactionBuilder, rpc } from "@stellar/stellar-sdk";
 import { approveToScArgs, buildCctpApprove, buildStellarToHyperCoreDeposit, quoteMaxFee7, toScArgs, type ApproveArgs, type DepositForBurnArgs, type IrisFeeEntry, type Network, } from "@parallax/core";
 const MAX_I128 = (1n << 127n) - 1n;
 const MAX_U32 = 0xffffffff;
@@ -22,10 +22,10 @@ export interface DepositRequest {
 export function createDepositPlan(request: DepositRequest): DepositPlan {
     if (request.network !== "testnet")
         throw new Error("Mainnet deposits are disabled pending audit");
-    if (!Address.fromString(request.stellarAddress).toString().startsWith("G")) {
+    if (typeof request.stellarAddress !== "string" || !StrKey.isValidEd25519PublicKey(request.stellarAddress)) {
         throw new Error("Deposit source must be a Stellar G-address");
     }
-    if (request.amount7 <= 0n || request.amount7 > MAX_I128)
+    if (typeof request.amount7 !== "bigint" || request.amount7 <= 0n || request.amount7 > MAX_I128)
         throw new Error("Invalid deposit amount");
     if (!Number.isSafeInteger(request.latestLedger) || request.latestLedger < 1) {
         throw new Error("Invalid latest ledger");
@@ -67,22 +67,24 @@ export interface StellarRpc {
 export type DepositStep = "approval" | "burn";
 export class StellarDepositSdk {
     constructor(private readonly server: StellarRpc) { }
-    async prepare(plan: DepositPlan, step: DepositStep, maxFeeStroops: bigint): Promise<Transaction> {
+    async prepare(input: DepositPlan, step: DepositStep, maxFeeStroops: bigint): Promise<Transaction> {
+        const plan = structuredClone(input);
         if (plan.network !== "testnet")
             throw new Error("Mainnet deposits are disabled pending audit");
         if (step !== "approval" && step !== "burn")
             throw new Error("Invalid deposit step");
-        if (maxFeeStroops < BigInt(BASE_FEE))
-            throw new Error("Fee cap is below the base fee");
+        if (typeof maxFeeStroops !== "bigint" || maxFeeStroops < BigInt(BASE_FEE) || maxFeeStroops > BigInt(MAX_U32))
+            throw new Error("Fee cap must be between the base fee and u32 maximum");
         validatePlan(plan);
         const network = await this.server.getNetwork();
         if (network.passphrase !== Networks.TESTNET)
             throw new Error("RPC is not on Stellar testnet");
-        if (step === "approval") {
-            const ledger = await this.server.getLatestLedger();
-            if (!Number.isSafeInteger(ledger.sequence) || plan.approval.expirationLedger <= ledger.sequence + 2) {
-                throw new Error("Approval expires too soon; create a new deposit plan");
-            }
+        const ledger = await this.server.getLatestLedger();
+        if (!Number.isSafeInteger(ledger.sequence) || ledger.sequence < 1 || ledger.sequence > MAX_U32) {
+            throw new Error("RPC returned an invalid latest ledger");
+        }
+        if (plan.approval.expirationLedger <= ledger.sequence + 2) {
+            throw new Error("Approval expires too soon; create a new deposit plan");
         }
         const source = plan.burn.caller;
         const account = await this.server.getAccount(source);
@@ -96,13 +98,49 @@ export class StellarDepositSdk {
             networkPassphrase: Networks.TESTNET,
         }).addOperation(call).setTimeout(60).build();
         const prepared = await this.server.prepareTransaction(transaction);
+        if (!(prepared instanceof Transaction) || typeof prepared.fee !== "string" || !/^\d+$/.test(prepared.fee))
+            throw new Error("RPC returned an invalid prepared transaction");
         if (BigInt(prepared.fee) > maxFeeStroops)
             throw new Error("Prepared transaction exceeds fee cap");
+        const original = transaction.toEnvelope();
+        const result = prepared.toEnvelope();
+        if (original.type !== "envelopeTypeTx" || result.type !== "envelopeTypeTx"
+            || prepared.networkPassphrase !== Networks.TESTNET || prepared.signatures.length !== 0) {
+            throw new Error("RPC changed the prepared transaction");
+        }
+        const before = original.value.tx;
+        const after = result.value.tx;
+        const expectedOp = before.operations[0];
+        const preparedOp = after.operations[0];
+        if (before.sourceAccount.toXdr("base64") !== after.sourceAccount.toXdr("base64")
+            || before.seqNum !== after.seqNum
+            || before.cond.toXdr("base64") !== after.cond.toXdr("base64")
+            || before.memo.toXdr("base64") !== after.memo.toXdr("base64")
+            || before.fee > after.fee
+            || BigInt(after.fee) !== BigInt(prepared.fee)
+            || after.operations.length !== 1
+            || expectedOp?.body.type !== "invokeHostFunction"
+            || preparedOp?.body.type !== "invokeHostFunction"
+            || preparedOp.sourceAccount !== null
+            || preparedOp.body.value.auth.some((entry) => entry.credentials.type !== "sorobanCredentialsSourceAccount")
+            || expectedOp.body.value.hostFunction.toXdr("base64") !== preparedOp.body.value.hostFunction.toXdr("base64")) {
+            throw new Error("RPC changed the prepared transaction");
+        }
         return prepared;
     }
 }
 function validatePlan(plan: DepositPlan): void {
     const burn = plan.burn;
+    if (typeof burn.caller !== "string" || !StrKey.isValidEd25519PublicKey(burn.caller))
+        throw new Error("Deposit source must be a Stellar G-address");
+    if (typeof plan.amountRequested7 !== "bigint" || plan.amountRequested7 <= 0n || plan.amountRequested7 > MAX_I128
+        || typeof burn.maxFee !== "bigint" || burn.maxFee < 0n || burn.maxFee > MAX_I128)
+        throw new Error("Invalid deposit amount or CCTP fee");
+    if (!Number.isSafeInteger(plan.approval.expirationLedger) || plan.approval.expirationLedger < 1
+        || plan.approval.expirationLedger > MAX_U32)
+        throw new Error("Invalid approval expiration ledger");
+    if (!(burn.hookData instanceof Uint8Array))
+        throw new Error("Deposit plan has changed");
     const recipient = `0x${Array.from(burn.hookData.slice(32, 52), (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
     const expected = buildStellarToHyperCoreDeposit({
         network: plan.network,
@@ -134,11 +172,11 @@ function validatePlan(plan: DepositPlan): void {
     }
 }
 function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
-    return left.length === right.length && left.every((byte, index) => byte === right[index]);
+    return left instanceof Uint8Array && left.length === right.length && left.every((byte, index) => byte === right[index]);
 }
-export function createStellarRpc(url: string): StellarRpc {
+export function createStellarRpc(url: string): rpc.Server {
     const parsed = new URL(url);
     if (parsed.protocol !== "https:")
         throw new Error("Stellar RPC URL must use HTTPS");
-    return new rpc.Server(parsed.toString());
+    return new rpc.Server(parsed.toString(), { timeout: 10_000 });
 }
