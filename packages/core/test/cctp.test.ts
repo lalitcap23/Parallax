@@ -55,6 +55,12 @@ describe("max fee quote", () => {
         expect(() => quoteMaxFee7(1n, [{ finalityThreshold: 1000, minimumFee: 1 }])).toThrow(/2000/);
         expect(() => quoteMaxFee7(1n, [{ finalityThreshold: 2000, minimumFee: 1 }])).toThrow(/forwardFee/);
     });
+    it("rejects malformed forwarding fees", () => {
+        for (const med of [-1, 2.5, NaN, Infinity, 2 ** 53]) {
+            const entry = { finalityThreshold: 2000, minimumFee: 0, forwardFee: { low: 1, med, high: 3 } };
+            expect(() => quoteMaxFee7(10000000n, [entry])).toThrow(/forwarding fee/);
+        }
+    });
 });
 describe("deposit_for_burn_with_hook args", () => {
     const caller = Keypair.random().publicKey();
@@ -80,6 +86,11 @@ describe("deposit_for_burn_with_hook args", () => {
         expect(() => buildStellarToHyperCoreDeposit({ ...base, amount7: 2000000n, maxFee7: 2000000n })).toThrow();
         expect(() => buildStellarToHyperCoreDeposit({ ...base, amount7: 9n, maxFee7: 0n })).toThrow(/small/);
         expect(() => buildStellarToHyperCoreDeposit({ ...base, caller: "GBAD", amount7: 100000000n, maxFee7: 1n })).toThrow();
+    });
+    it("caps the testnet burn amount at 1000 USDC", () => {
+        const base = { network: "testnet" as const, caller, hyperCoreRecipient: RECIPIENT, maxFee7: 10n };
+        expect(buildStellarToHyperCoreDeposit({ ...base, amount7: parseUnits("1000", 7) }).amount).toBe(parseUnits("1000", 7));
+        expect(() => buildStellarToHyperCoreDeposit({ ...base, amount7: parseUnits("1000.000001", 7) })).toThrow(/1000 USDC/);
     });
     it("encodes nine ScVals in contract parameter order", () => {
         const args = buildStellarToHyperCoreDeposit({

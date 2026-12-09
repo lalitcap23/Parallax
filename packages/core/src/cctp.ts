@@ -76,7 +76,10 @@ export function quoteMaxFee7(amount7: bigint, entries: readonly IrisFeeEntry[], 
     }
     const feeMicroBps = BigInt(Math.ceil(entry.minimumFee * 1000000));
     const protocol6 = ceilDiv(amount6 * feeMicroBps, 10000n * 1000000n);
-    const forward6 = BigInt(Math.ceil(entry.forwardFee[tier]));
+    const forward = entry.forwardFee[tier];
+    if (!Number.isSafeInteger(forward) || forward < 0)
+        throw new Error(`Invalid forwarding fee for tier ${tier}`);
+    const forward6 = BigInt(forward);
     return (protocol6 + forward6) * 10n;
 }
 export interface DepositForBurnArgs {
@@ -105,6 +108,8 @@ export function buildStellarToHyperCoreDeposit(params: {
     const amount = params.amount7 - (params.amount7 % 10n);
     if (amount <= 0n)
         throw new Error("Amount too small");
+    if (network === "testnet" && amount > 1000n * 10_000_000n)
+        throw new Error("HyperCore testnet deposits are limited to 1000 USDC");
     if (maxFee7 < 0n)
         throw new Error("maxFee must be >= 0");
     if (maxFee7 >= amount)
