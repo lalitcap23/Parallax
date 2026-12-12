@@ -1,0 +1,23 @@
+{
+  "name": "@parallax/testnet",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "predev": "npm run build --workspace @parallax/sdk",
+    "dev": "vite --host 127.0.0.1",
+    "prebuild": "npm run build --workspace @parallax/sdk",
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit",
+    "test": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@parallax/core": "0.1.0",
+    "@parallax/sdk": "0.1.0",
+    "@stellar/varial-sdk": "^7.0.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3",
+    "vite": "^8.4.2"
+  }
+}

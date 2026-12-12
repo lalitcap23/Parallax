@@ -1,9 +1,10 @@
 {
   "name": "parallax",
   "private": true,
-  "workspaces": ["packages/*"],
+  "workspaces": ["packages/*", "apps/*"],
   "scripts": {
-    "test": "npm run test --workspaces",
+    "test": "npm run test --workspaces && npm run test:scripts",
+    "test:scripts": "node --test scripts/fee-splitter-testnet.test.mjs",
     "typecheck": "npm run typecheck --workspaces",
     "test:contracts": "cargo test --workspace"
   }
