@@ -4,7 +4,7 @@
 
 Orders execute on Hyperliquid. The planned funding route moves native Stellar USDC through Circle CCTP into HyperCore. Parallax is designed around user controlled accounts: trading agents may place and cancel orders, while withdrawals and account approvals require the user's own signing key.
 
-> **Project status:** This repository is a tested prototype, not a live wallet product. It contains a Soroban fee contract, a TypeScript core engine, and a testnet deposit preparation SDK. Nothing here has been deployed or audited. Mainnet deposits are disabled in the SDK.
+> **Project status:** This repository is a tested prototype, not a live wallet product. It contains a Soroban fee contract, a TypeScript core engine, a testnet wallet SDK, and a browser deposit console. No end-to-end testnet transfer or FeeSplitter deployment has been completed. Nothing here has been audited. Mainnet deposits are disabled in the SDK.
 
 ## The idea
 
@@ -12,8 +12,8 @@ Orders execute on Hyperliquid. The planned funding route moves native Stellar US
 | --- | --- | --- |
 | **Trade** | Long or short BTC, ETH, and XLM from a Stellar wallet | Hyperliquid order builders and a venue adapter; no wallet UI or production order service |
 | **Shield** | Hedge an XLM holding with a short XLM perp | A decision engine and one tick runner with margin and reduce only safeguards; no hosted scheduler |
-| **Deposit** | Move Stellar USDC to a HyperCore trading account | CCTP V2 call builders and a testnet SDK that prepares wallet signable transactions; no submission or attestation tracker |
-| **Partner fees** | Share trading revenue with integrated wallets | Fee aggregation, Merkle proofs, and a Soroban `FeeSplitter` contract; no deployed epoch job |
+| **Deposit** | Move Stellar USDC to a HyperCore trading account | CCTP V2 call builders, Freighter signing and submission, Stellar confirmation, Circle status polling, and a testnet browser console |
+| **Partner fees** | Share trading revenue with integrated wallets | Fee aggregation, Merkle proofs, a Soroban `FeeSplitter` contract, and a testnet deploy/post/claim smoke script; no deployed epoch job |
 
 Shield is a hedge, not a promise of a fixed dollar value. Perpetual positions can incur funding costs, slippage, and liquidation risk. The wallet and service must show these risks before a user enables it.
 
@@ -43,7 +43,11 @@ The deposit route is **Stellar domain 27 → HyperEVM domain 19 → HyperCore**.
 | [`packages/core/src/venue.ts`](packages/core/src/venue.ts) | Venue interface and Hyperliquid adapter |
 | [`packages/core/src/shieldRunner.ts`](packages/core/src/shieldRunner.ts) | One Shield cycle: read, decide, and submit a safe order when funded |
 | [`packages/sdk/src/stellarDeposit.ts`](packages/sdk/src/stellarDeposit.ts) | Testnet deposit plan and transaction preparation |
+| [`packages/sdk/src/stellarWallet.ts`](packages/sdk/src/stellarWallet.ts) | Wallet signing, safe submission, and ordered Stellar confirmations |
+| [`packages/sdk/src/cctpStatus.ts`](packages/sdk/src/cctpStatus.ts) | Circle Iris attestation and forwarding status |
+| [`apps/testnet`](apps/testnet) | Browser console for Freighter/Varial signed testnet deposits |
 | [`contracts/fee-splitter/src/lib.rs`](contracts/fee-splitter/src/lib.rs) | Soroban contract that derives each epoch root and funded total from its payout list |
+| [`scripts/fee-splitter-testnet.mjs`](scripts/fee-splitter-testnet.mjs) | Testnet contract build, deploy, funded epoch, and claim verification |
 
 The core package exposes these modules through [`packages/core/src/index.ts`](packages/core/src/index.ts). See [architecture and trust model](docs/ARCHITECTURE.md) for the full flow and testnet checklist.
 
@@ -53,7 +57,7 @@ Use Node.js 22 or newer, npm, and Rust 1.85 or newer. The repository has npm wor
 
 ```bash
 npm ci
-npm test --workspaces
+npm test
 npm run typecheck --workspaces
 npm run build --workspaces
 
@@ -68,23 +72,34 @@ rustup target add wasm32v1-none
 stellar contract build
 ```
 
-The current test suites contain **74 core TypeScript tests, 5 SDK TypeScript tests, and 17 contract tests**. Tests cover invalid inputs and failure paths as well as successful flows.
+The current test suites contain **76 core TypeScript tests, 16 SDK TypeScript tests, 2 FeeSplitter script tests, and 17 contract tests**. Tests cover invalid inputs and failure paths as well as successful flows.
 
 ## Prepare a Stellar testnet deposit
 
-`@parallax/sdk` prepares transactions; it does not sign or send them. Your wallet integration must provide the user's Stellar G-address and HyperCore recipient address, retrieve current Circle fee entries and the latest Stellar ledger, then handle signing, submission, and confirmation.
+Run the browser console with a Freighter/Varial wallet set to Stellar testnet:
+
+```bash
+npm ci
+npm run dev --workspace @parallax/testnet
+```
+
+Connect a funded testnet G-address, enter a HyperCore testnet recipient, and review the live Circle fee quote. The console asks the wallet to sign an exact USDC approval and then a CCTP burn. It waits for Stellar confirmation and displays Circle's forwarding status. No transaction runs until you press **Approve & deposit** and approve both wallet prompts. Circle requires a testnet recipient address with an existing HyperCore mainnet account, and testnet deposits are capped at 1,000 USDC. Circle's forwarded status does not prove the HyperCore balance was credited; verify that balance separately.
+
+For a custom wallet integration, use the SDK with a signer supplied by the browser wallet:
 
 ```ts
-import { parseUnits, type IrisFeeEntry } from "@parallax/core";
-import { createDepositPlan, createStellarRpc, StellarDepositSdk } from "@parallax/sdk";
+import { irisFeeUrl, parseUnits } from "@parallax/core";
+import { createDepositPlan, createFreighterSigner, createStellarRpc, StellarDepositWalletSdk, getCctpDepositStatus } from "@parallax/sdk";
+import { signTransaction } from "@stellar/varial-sdk";
 
 async function prepareDeposit(
   stellarAddress: string,
   hyperCoreRecipient: string,
-  feeEntries: IrisFeeEntry[],
-  maxFeeStroops: bigint,
 ) {
   const rpc = createStellarRpc("https://soroban-testnet.stellar.org");
+  const feeResponse = await fetch(irisFeeUrl("testnet"));
+  if (!feeResponse.ok) throw new Error("Circle fee quote failed");
+  const feeEntries = await feeResponse.json();
   const latestLedger = (await rpc.getLatestLedger()).sequence;
   const plan = createDepositPlan({
     network: "testnet",
@@ -94,20 +109,21 @@ async function prepareDeposit(
     feeEntries,
     latestLedger,
   });
-  const sdk = new StellarDepositSdk(rpc);
-  const approval = await sdk.prepare(plan, "approval", maxFeeStroops);
-  return { sdk, plan, approval };
+  const sdk = new StellarDepositWalletSdk(rpc);
+  const signer = createFreighterSigner(signTransaction);
+  const result = await sdk.execute(plan, signer, { maxFeeStroops: 1_000_000n });
+  return getCctpDepositStatus(result.burn.hash);
 }
 ```
 
-Fetch the fee entries from the URL returned by `irisFeeUrl("testnet")` in `@parallax/core`. The SDK expects entries with a `finalityThreshold` of `2000` and a `forwardFee`. After the wallet submits **and confirms** the approval, call `sdk.prepare(plan, "burn", maxFeeStroops)` to get a burn transaction with a fresh account sequence. Have the wallet sign and submit that transaction separately. If the approval is nearing expiry, create a new plan.
+The caller must request wallet access and check that its network passphrase is Stellar testnet before this example. The SDK expects Circle fee entries with `finalityThreshold` 2000 and a `forwardFee`. It confirms the approval before preparing the burn with a fresh sequence. If an outcome is ambiguous, inspect the transaction hash before retrying. The browser console implements these checks and exposes the transaction hashes.
 
 Two fee amounts have different units:
 
 - `plan.burn.maxFee` is the **CCTP fee limit**, in 7 decimal Stellar USDC base units.
-- `maxFeeStroops` is the **Stellar transaction fee cap** passed to `prepare`, in stroops of XLM.
+- `maxFeeStroops` is the **Stellar transaction fee cap** passed to the SDK, in stroops of XLM.
 
-`plan.amountBurned7` is truncated to CCTP's 6 decimal precision. `plan.dust7` shows the remainder that stays in the wallet. The approval covers exactly the burn amount. The SDK checks the RPC network, source account, approval lifetime, plan integrity, and prepared transaction fee before returning a transaction.
+`plan.amountBurned7` is truncated to CCTP's 6 decimal precision. `plan.dust7` shows the remainder that stays in the wallet. The approval covers exactly the burn amount. The SDK checks the RPC network, recipient eligibility, source account, approval lifetime, plan integrity, prepared transaction fee, wallet signature, and transaction confirmation. Circle status must be polled again until forwarding completes. The [FeeSplitter testnet guide](docs/FEE_SPLITTER_TESTNET.md) describes the separate contract smoke run.
 
 ## Safety properties
 
@@ -124,9 +140,9 @@ These checks do not replace live testnet validation or an external security audi
 
 1. Implement a user signed withdrawal route from HyperCore back to Stellar.
 2. Add passkey based accounts, user controlled trading keys, and agent key lifecycle management.
-3. Build the order service, Shield scheduler, CCTP attestation tracker, limits, and kill switch.
+3. Build the order service, Shield scheduler, persistent deposit tracker, limits, and kill switch.
 4. Run the partner fee epoch job and deploy FeeSplitter to testnet.
-5. Integrate wallet signing, submission, transaction status, and a wallet facing Trade and Shield UI.
+5. Build a wallet facing Trade and Shield UI.
 6. Complete the [testnet checklist](docs/ARCHITECTURE.md#testnet-checklist-before-mainnet), backtest Shield, and obtain an external audit before mainnet use.
 
 Parallax is intended as **Stellar's gateway to perps**. The code here is the foundation for that experience, and the roadmap above marks the work still needed to deliver it.

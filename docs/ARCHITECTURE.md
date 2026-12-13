@@ -32,10 +32,12 @@
 3. The user signs two Soroban calls: USDC `approve` (exact amount) then `deposit_for_burn_with_hook`.
 4. Circle attests; the CctpForwarder on HyperEVM mints and forwards into the user's HyperCore perps balance.
 
-`packages/sdk` prepares the approval and burn as separate testnet Soroban transactions.
-The wallet signs and submits each one, with confirmation between them. The SDK checks the
-RPC network, fee cap, approval expiry and deposit plan before returning a transaction.
-Submission, attestation tracking and mainnet activation remain integration work.
+`packages/sdk` prepares, signs through a supplied wallet signer, submits and confirms the
+approval and burn as separate testnet Soroban transactions. It checks the RPC network, fee cap,
+approval expiry, recipient eligibility, wallet signature and deposit plan. Circle Iris status
+polling reports attestation and destination forwarding. The `apps/testnet` browser console
+uses Freighter/Varial for the user approvals. HyperCore credit still requires independent
+balance verification, and live end-to-end testing remains pending.
 
 ## Shield loop (implemented in `shield.ts` and `shieldRunner.ts`)
 
